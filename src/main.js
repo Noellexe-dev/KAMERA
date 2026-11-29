@@ -86,19 +86,78 @@ function disposeFrame(frame) {
   if (frame && typeof frame.close === 'function') frame.close();
 }
 
-async function toFrame(source, width, height) {
+function applyExifTransform(context, orientation, width, height) {
+  switch (orientation) {
+    case 2: context.translate(width, 0); context.scale(-1, 1); break;
+    case 3: context.translate(width, height); context.rotate(Math.PI); break;
+    case 4: context.translate(0, height); context.scale(1, -1); break;
+    case 5: context.rotate(Math.PI / 2); context.scale(1, -1); break;
+    case 6: context.translate(height, 0); context.rotate(Math.PI / 2); break;
+    case 7: context.translate(height, width); context.rotate(Math.PI / 2); context.scale(1, -1); break;
+    case 8: context.translate(0, width); context.rotate(-Math.PI / 2); break;
+    default: break;
+  }
+}
+
+async function readExifOrientation(blob) {
+  if (!blob || blob.size < 4) return 1;
+  const view = new DataView(await blob.arrayBuffer());
+  if (view.byteLength < 4 || view.getUint16(0, false) !== 0xffd8) return 1;
+  let offset = 2;
+  while (offset + 4 <= view.byteLength) {
+    if (view.getUint8(offset) !== 0xff) break;
+    const marker = view.getUint8(offset + 1);
+    if (marker === 0xd8 || marker === 0xd9) { offset += 2; continue; }
+    const size = view.getUint16(offset + 2, false);
+    if (marker === 0xe1) {
+      const start = offset + 4;
+      if (start + 8 <= view.byteLength &&
+          view.getUint32(start, false) === 0x45786966 &&
+          view.getUint16(start + 4, false) === 0x0000) {
+        const tiff = start + 6;
+        const little = view.getUint16(tiff, false) === 0x4949;
+        if (view.getUint16(tiff + 2, little) !== 42) return 1;
+        const ifd = tiff + view.getUint32(tiff + 4, little);
+        if (ifd + 2 > view.byteLength) return 1;
+        const entries = view.getUint16(ifd, little);
+        for (let index = 0; index < entries; index++) {
+          const entry = ifd + 2 + index * 12;
+          if (entry + 12 > view.byteLength) break;
+          if (view.getUint16(entry, little) === 0x0112) {
+            const value = view.getUint16(entry + 8, little);
+            return value >= 1 && value <= 8 ? value : 1;
+          }
+        }
+      }
+    }
+    offset += 2 + size;
+  }
+  return 1;
+}
+
+async function toFrame(source, width, height, orientation = 1) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  canvas.getContext('2d').drawImage(source, 0, 0, width, height);
+  const context = canvas.getContext('2d');
+  const sourceWidth = source.width;
+  const sourceHeight = source.height;
+  const uprightWidth = orientation >= 5 ? sourceHeight : sourceWidth;
+  const uprightHeight = orientation >= 5 ? sourceWidth : sourceHeight;
+  context.save();
+  context.scale(width / uprightWidth, height / uprightHeight);
+  applyExifTransform(context, orientation, sourceWidth, sourceHeight);
+  context.drawImage(source, 0, 0, sourceWidth, sourceHeight);
+  context.restore();
   if (typeof createImageBitmap === 'function') return createImageBitmap(canvas);
   return canvas;
 }
 
 async function bitmapFromBlob(blob) {
+  const orientation = await readExifOrientation(blob);
   if (typeof createImageBitmap === 'function') {
     try {
-      return await createImageBitmap(blob, { imageOrientation: 'from-image' });
+      return { bitmap: await createImageBitmap(blob, { imageOrientation: 'none' }), orientation };
     } catch (_) {
       // Fallback below.
     }
@@ -111,7 +170,7 @@ async function bitmapFromBlob(blob) {
     image.src = url;
   });
   URL.revokeObjectURL(url);
-  return image;
+  return { bitmap: image, orientation: 1 };
 }
 
 function processingSize() {
@@ -244,9 +303,9 @@ async function grabFreshFrame(width, height) {
   if (state.imageCapture) {
     try {
       const blob = await state.imageCapture.takePhoto();
-      const source = await bitmapFromBlob(blob);
-      const frame = await toFrame(source, width, height);
-      disposeFrame(source);
+      const { bitmap, orientation } = await bitmapFromBlob(blob);
+      const frame = await toFrame(bitmap, width, height, orientation);
+      disposeFrame(bitmap);
       return frame;
     } catch (error) {
       console.warn('takePhoto no disponible; se usa el preview', error);
@@ -254,6 +313,27 @@ async function grabFreshFrame(width, height) {
   }
   await delay(110);
   return toFrame(ui.viewfinder, width, height);
+}
+
+async function grabFirstFrame() {
+  if (state.imageCapture) {
+    try {
+      const blob = await state.imageCapture.takePhoto();
+      const { bitmap, orientation } = await bitmapFromBlob(blob);
+      const uprightWidth = orientation >= 5 ? bitmap.height : bitmap.width;
+      const uprightHeight = orientation >= 5 ? bitmap.width : bitmap.height;
+      const scale = Math.min(1, state.profile.maxSide / Math.max(uprightWidth, uprightHeight));
+      const width = Math.max(2, Math.round(uprightWidth * scale));
+      const height = Math.max(2, Math.round(uprightHeight * scale));
+      const frame = await toFrame(bitmap, width, height, orientation);
+      disposeFrame(bitmap);
+      return { frame, width, height };
+    } catch (error) {
+      console.warn('Primera foto completa no disponible; se usa el preview', error);
+    }
+  }
+  const { w, h } = processingSize();
+  return { frame: await toFrame(ui.viewfinder, w, h), width: w, height: h };
 }
 
 async function grayThumbnail(frame, size = 64) {
@@ -333,12 +413,18 @@ async function capture() {
 
   const config = MODES[state.mode];
   const frameCount = Math.min(config.frames, state.profile.burst);
-  const { w, h } = processingSize();
   const frames = [];
   const alignedExtra = [];
+  let w = 0;
+  let h = 0;
 
   try {
-    showProcessing(`Capturando ${frameCount} tomas…`);
+    showProcessing(`Capturando 1/${frameCount}…`);
+    const first = await grabFirstFrame();
+    w = first.width;
+    h = first.height;
+    frames.push(first.frame);
+
     while (frames.length < frameCount) {
       const frame = await grabFreshFrame(w, h);
       if (frame) frames.push(frame);

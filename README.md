@@ -12,6 +12,8 @@ Cámara computational instalable: se abre como página, pide permiso de cámara 
 - Fusión HDR por ganancias en espacio lineal + tone mapping ACES + conversión sRGB final en WebGL2.
 - Alineado por traslación de los fotogramas antes de fusionar (menos fantasmas).
 - La fusión usa solo tomas completas del sensor; el buffer previo queda para vista previa inmediata.
+- Orientación EXIF aplicada explícitamente (corrige fotos giradas en Samsung Galaxy A14).
+- Punto negro, contraste suave y nitidez equilibrada para eliminar el velo blanco y recuperar detalle.
 - Modos `AUTO`, `HDR` y `NOCHE`.
 - Galería local en IndexedDB, descarga y compartir.
 - Instalable desde Chrome Android (icono en pantalla de inicio) mediante `manifest.webmanifest` + service worker.

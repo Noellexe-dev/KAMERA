@@ -81,9 +81,24 @@ void main() {
   }
 
   vec3 merged = accumulated / max(weightSum, 0.0001);
+
+  vec2 texel = 1.0 / vec2(textureSize(u_tex0, 0));
+  vec3 center = toLinear(fetch(0, uv));
+  vec3 blur = (
+    toLinear(fetch(0, uv + vec2(texel.x, 0.0))) +
+    toLinear(fetch(0, uv - vec2(texel.x, 0.0))) +
+    toLinear(fetch(0, uv + vec2(0.0, texel.y))) +
+    toLinear(fetch(0, uv - vec2(0.0, texel.y)))
+  ) * 0.25;
+  merged = max(merged + (center - blur) * 0.12, vec3(0.0));
+
   float luma = luminance(merged);
   merged = mix(vec3(luma), merged, 1.05);
-  fragColor = vec4(toSRGB(aces(merged * 1.25)), 1.0);
+
+  vec3 graded = aces(merged * 1.18);
+  graded = clamp((graded - 0.015) / 0.985, 0.0, 1.0);
+  graded = clamp((graded - 0.5) * 1.06 + 0.5, 0.0, 1.0);
+  fragColor = vec4(toSRGB(graded), 1.0);
 }`;
 
 function compileShader(gl, type, source) {
