@@ -1,0 +1,10 @@
+{
+  "name": "kamera",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "KAMERA - cámara computational instalable (PWA)",
+  "scripts": {
+    "icons": "node scripts/generate-icons.mjs"
+  }
+}

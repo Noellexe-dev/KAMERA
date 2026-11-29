@@ -1,0 +1,417 @@
+import { HdrFuser } from './fusion.js';
+import { savePhoto, listPhotos } from './storage.js';
+
+const $ = (selector) => document.querySelector(selector);
+
+const ui = {
+  viewfinder: $('#viewfinder'),
+  flashBtn: $('#flashBtn'),
+  installBar: $('#installBar'),
+  installBtn: $('#installBtn'),
+  status: $('#status'),
+  modes: $('#modes'),
+  shutterBtn: $('#shutterBtn'),
+  galleryBtn: $('#galleryBtn'),
+  galleryThumb: $('#galleryThumb'),
+  switchBtn: $('#switchBtn'),
+  processing: $('#processing'),
+  processText: $('#processText'),
+  viewer: $('#viewer'),
+  viewerImg: $('#viewerImg'),
+  closeViewer: $('#closeViewer'),
+  downloadBtn: $('#downloadBtn'),
+  shareBtn: $('#shareBtn')
+};
+
+const MODES = {
+  AUTO: { frames: 3, gains: [0.85, 1.0, 1.18], sigma: 0.30 },
+  HDR: { frames: 5, gains: [0.55, 0.78, 1.0, 1.32, 1.75], sigma: 0.24 },
+  NOCHE: { frames: 5, gains: [0.5, 0.75, 1.05, 1.45, 2.0], sigma: 0.22 }
+};
+
+function detectProfile() {
+  const memory = navigator.deviceMemory ?? 4;
+  const cores = navigator.hardwareConcurrency ?? 4;
+  const capable = memory >= 6 && cores >= 6;
+  return {
+    maxSide: capable ? 1600 : 1200,
+    bufferSide: capable ? 900 : 700,
+    burst: capable ? 5 : 3,
+    useImageCapture: typeof window.ImageCapture === 'function'
+  };
+}
+
+const state = {
+  stream: null,
+  track: null,
+  imageCapture: null,
+  facing: 'environment',
+  mode: 'HDR',
+  busy: false,
+  torch: false,
+  buffer: [],
+  bufferRaf: 0,
+  bufferTimer: 0,
+  bufferW: 0,
+  bufferH: 0,
+  profile: detectProfile(),
+  fuser: null,
+  installPrompt: null,
+  statusTimer: 0,
+  galleryUrl: null,
+  viewerUrl: null,
+  lastBlob: null
+};
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function setStatus(message, isError = false) {
+  clearTimeout(state.statusTimer);
+  ui.status.textContent = message;
+  ui.status.classList.toggle('is-error', isError);
+  ui.status.classList.add('is-visible');
+  state.statusTimer = setTimeout(() => ui.status.classList.remove('is-visible'), 3200);
+}
+
+function showProcessing(text) {
+  ui.processText.textContent = text;
+  ui.processing.hidden = false;
+}
+
+function hideProcessing() {
+  ui.processing.hidden = true;
+}
+
+function disposeFrame(frame) {
+  if (frame && typeof frame.close === 'function') frame.close();
+}
+
+async function toFrame(source, width, height) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  canvas.getContext('2d').drawImage(source, 0, 0, width, height);
+  if (typeof createImageBitmap === 'function') return createImageBitmap(canvas);
+  return canvas;
+}
+
+async function bitmapFromBlob(blob) {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await createImageBitmap(blob, { imageOrientation: 'from-image' });
+    } catch (_) {
+      // Fallback below.
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const image = new Image();
+  await new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = reject;
+    image.src = url;
+  });
+  URL.revokeObjectURL(url);
+  return image;
+}
+
+function processingSize() {
+  const vw = ui.viewfinder.videoWidth || 1280;
+  const vh = ui.viewfinder.videoHeight || 720;
+  const scale = Math.min(1, state.profile.maxSide / Math.max(vw, vh));
+  return {
+    w: Math.max(2, Math.round(vw * scale)),
+    h: Math.max(2, Math.round(vh * scale))
+  };
+}
+
+function getFuser(width, height) {
+  if (!state.fuser || state.fuser.canvas?.width !== width || state.fuser.canvas?.height !== height) {
+    state.fuser?.destroy();
+    state.fuser = new HdrFuser();
+    state.fuser.init(width, height);
+  }
+  return state.fuser;
+}
+
+function canvasToBlob(canvas, type, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('No se pudo codificar la foto'))), type, quality);
+  });
+}
+
+function stopBuffer() {
+  if (state.bufferRaf && typeof ui.viewfinder.cancelVideoFrameCallback === 'function') {
+    ui.viewfinder.cancelVideoFrameCallback(state.bufferRaf);
+  }
+  state.bufferRaf = 0;
+  clearInterval(state.bufferTimer);
+  state.bufferTimer = 0;
+  state.buffer.forEach(disposeFrame);
+  state.buffer = [];
+}
+
+function startBuffer() {
+  stopBuffer();
+  const vw = ui.viewfinder.videoWidth || 1280;
+  const vh = ui.viewfinder.videoHeight || 720;
+  const scale = Math.min(1, state.profile.bufferSide / Math.max(vw, vh));
+  state.bufferW = Math.max(2, Math.round(vw * scale));
+  state.bufferH = Math.max(2, Math.round(vh * scale));
+  let lastPush = 0;
+
+  const push = async (now) => {
+    if (state.busy || now - lastPush < 140 || !ui.viewfinder.videoWidth) return;
+    lastPush = now;
+    const frame = await toFrame(ui.viewfinder, state.bufferW, state.bufferH);
+    state.buffer.push(frame);
+    while (state.buffer.length > 6) disposeFrame(state.buffer.shift());
+  };
+
+  if (typeof ui.viewfinder.requestVideoFrameCallback === 'function') {
+    const callback = (now) => {
+      push(now).catch(() => {});
+      state.bufferRaf = ui.viewfinder.requestVideoFrameCallback(callback);
+    };
+    state.bufferRaf = ui.viewfinder.requestVideoFrameCallback(callback);
+  } else {
+    state.bufferTimer = setInterval(() => push(performance.now()).catch(() => {}), 160);
+  }
+}
+
+function updateCapabilities() {
+  const capabilities = state.track?.getCapabilities?.() ?? {};
+  ui.flashBtn.hidden = !capabilities.torch;
+  if (!capabilities.torch) state.torch = false;
+  ui.flashBtn.classList.toggle('is-on', state.torch);
+}
+
+function stopCamera() {
+  stopBuffer();
+  state.stream?.getTracks().forEach((track) => track.stop());
+  state.stream = null;
+  state.track = null;
+  state.imageCapture = null;
+  ui.viewfinder.srcObject = null;
+}
+
+async function startCamera() {
+  stopCamera();
+  setStatus('Abriendo KAMERA…');
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setStatus('KAMERA necesita HTTPS o localhost para usar la cámara', true);
+    return;
+  }
+
+  try {
+    state.stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: state.facing,
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        frameRate: { ideal: 30, max: 60 }
+      }
+    });
+  } catch (error) {
+    setStatus(`No se pudo abrir la cámara: ${error.message}`, true);
+    return;
+  }
+
+  ui.viewfinder.srcObject = state.stream;
+  try { await ui.viewfinder.play(); } catch (_) { /* autoplay muted */ }
+  state.track = state.stream.getVideoTracks()[0];
+  if (state.profile.useImageCapture) {
+    try { state.imageCapture = new window.ImageCapture(state.track); } catch (_) { /* fallback */ }
+  }
+  ui.viewfinder.classList.toggle('mirror', state.facing === 'user');
+  updateCapabilities();
+  startBuffer();
+  setStatus(`Adaptado · ${state.profile.maxSide}px · ${Math.min(MODES[state.mode].frames, state.profile.burst)} tomas`);
+}
+
+async function toggleTorch() {
+  if (!state.track?.getCapabilities?.()?.torch) return;
+  try {
+    await state.track.applyConstraints({ advanced: [{ torch: !state.torch }] });
+    state.torch = !state.torch;
+    ui.flashBtn.classList.toggle('is-on', state.torch);
+  } catch (error) {
+    setStatus(`No se pudo activar la linterna: ${error.message}`, true);
+  }
+}
+
+async function grabFreshFrame(width, height) {
+  if (state.imageCapture) {
+    try {
+      const blob = await state.imageCapture.takePhoto();
+      const source = await bitmapFromBlob(blob);
+      const frame = await toFrame(source, width, height);
+      disposeFrame(source);
+      return frame;
+    } catch (error) {
+      console.warn('takePhoto no disponible; se usa el preview', error);
+    }
+  }
+  await delay(110);
+  return toFrame(ui.viewfinder, width, height);
+}
+
+async function capture() {
+  if (state.busy || !state.stream) return;
+  state.busy = true;
+  ui.shutterBtn.disabled = true;
+
+  const config = MODES[state.mode];
+  const frameCount = Math.min(config.frames, state.profile.burst);
+  const { w, h } = processingSize();
+  const frames = [];
+
+  try {
+    showProcessing(`Preparando ${frameCount} tomas…`);
+    const preCount = Math.min(3, Math.max(0, frameCount - 2));
+    const bufferedFrames = preCount > 0 ? state.buffer.splice(-preCount) : [];
+    for (const buffered of bufferedFrames) {
+      frames.push(await toFrame(buffered, w, h));
+      disposeFrame(buffered);
+    }
+
+    while (frames.length < frameCount) {
+      const frame = await grabFreshFrame(w, h);
+      if (frame) frames.push(frame);
+      showProcessing(`Capturando ${frames.length}/${frameCount}…`);
+      if (frames.length >= 10) break;
+    }
+
+    if (frames.length < 2) throw new Error('No se capturaron suficientes fotogramas');
+
+    showProcessing('Alineando y fusionando…');
+    await delay(30);
+    const gains = config.gains.slice(0, frames.length);
+    while (gains.length < frames.length) gains.push(1);
+    const merged = getFuser(w, h).fuse(frames, gains, {
+      sigma: config.sigma,
+      mirror: state.facing === 'user'
+    });
+    frames.forEach(disposeFrame);
+    frames.length = 0;
+
+    showProcessing('Guardando…');
+    const blob = await canvasToBlob(merged, 'image/jpeg', 0.94);
+    const id = await savePhoto(blob, { mode: state.mode, width: w, height: h });
+    state.lastBlob = blob;
+    state.lastId = id;
+    await renderGallery();
+    showResult(blob);
+    setStatus(`Foto KAMERA guardada · ${state.mode}`);
+  } catch (error) {
+    setStatus(`Error: ${error.message}`, true);
+  } finally {
+    frames.forEach(disposeFrame);
+    state.busy = false;
+    ui.shutterBtn.disabled = false;
+    hideProcessing();
+  }
+}
+
+async function renderGallery() {
+  if (state.galleryUrl) URL.revokeObjectURL(state.galleryUrl);
+  state.galleryUrl = null;
+  const photos = await listPhotos(6);
+  if (photos.length) {
+    state.galleryUrl = URL.createObjectURL(photos[0].blob);
+    ui.galleryThumb.style.backgroundImage = `url(${state.galleryUrl})`;
+  } else {
+    ui.galleryThumb.style.backgroundImage = 'none';
+  }
+}
+
+function showResult(blob) {
+  if (state.viewerUrl) URL.revokeObjectURL(state.viewerUrl);
+  state.viewerUrl = URL.createObjectURL(blob);
+  ui.viewerImg.src = state.viewerUrl;
+  ui.viewer.hidden = false;
+}
+
+function downloadBlob(blob) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `KAMERA-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function shareBlob(blob) {
+  const file = new File([blob], 'KAMERA.jpg', { type: 'image/jpeg' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: 'KAMERA' });
+    } catch (_) {
+      // Compartir cancelado.
+    }
+  } else {
+    downloadBlob(blob);
+  }
+}
+
+ui.modes.addEventListener('click', (event) => {
+  const button = event.target.closest('.mode');
+  if (!button) return;
+  state.mode = button.dataset.mode;
+  ui.modes.querySelectorAll('.mode').forEach((item) => {
+    const active = item === button;
+    item.classList.toggle('is-active', active);
+    item.setAttribute('aria-selected', String(active));
+  });
+  setStatus(`Modo ${state.mode} · ${Math.min(MODES[state.mode].frames, state.profile.burst)} tomas`);
+});
+
+ui.shutterBtn.addEventListener('click', capture);
+ui.flashBtn.addEventListener('click', toggleTorch);
+ui.galleryBtn.addEventListener('click', () => {
+  if (state.lastBlob) showResult(state.lastBlob);
+  else setStatus('Todavía no hay fotos en KAMERA');
+});
+ui.switchBtn.addEventListener('click', async () => {
+  state.facing = state.facing === 'environment' ? 'user' : 'environment';
+  await startCamera();
+});
+
+ui.closeViewer.addEventListener('click', () => { ui.viewer.hidden = true; });
+ui.downloadBtn.addEventListener('click', () => state.lastBlob && downloadBlob(state.lastBlob));
+ui.shareBtn.addEventListener('click', () => state.lastBlob && shareBlob(state.lastBlob));
+
+ui.installBtn.addEventListener('click', async () => {
+  if (!state.installPrompt) {
+    setStatus('En Chrome: menú ⋮ → Instalar app / Añadir a pantalla de inicio');
+    return;
+  }
+  await state.installPrompt.prompt();
+  state.installPrompt = null;
+  ui.installBar.hidden = true;
+});
+
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  state.installPrompt = event;
+  ui.installBar.hidden = false;
+});
+window.addEventListener('appinstalled', () => {
+  state.installPrompt = null;
+  ui.installBar.hidden = true;
+  setStatus('KAMERA instalada en la pantalla de inicio');
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopBuffer();
+  else if (state.stream) startBuffer();
+});
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+}
+
+renderGallery().catch(() => {});
+startCamera();
