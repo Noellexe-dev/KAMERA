@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="theme-color" content="#07080a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="KAMERA: cámara computational instalable con ráfaga HDR." />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+  <title>KAMERA</title>
+</head>
+<body>
+  <main id="app">
+    <video id="viewfinder" autoplay muted playsinline></video>
+    <div class="shade" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <div class="brand"><span class="brand-dot"></span>KAMERA</div>
+      <button id="flashBtn" class="icon-btn" type="button" aria-label="Linterna" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 5 13h5l-1 9 8-12h-5l1-8Z"/></svg>
+      </button>
+    </header>
+
+    <div id="installBar" class="install-bar" hidden>
+      <span>Instala KAMERA en tu pantalla de inicio</span>
+      <button id="installBtn" type="button">Instalar</button>
+    </div>
+
+    <div id="status" class="status" role="status"></div>
+
+    <section class="hud">
+      <div id="modes" class="modes" role="tablist" aria-label="Modo de captura">
+        <button class="mode" type="button" data-mode="AUTO" role="tab">AUTO</button>
+        <button class="mode is-active" type="button" data-mode="HDR" role="tab" aria-selected="true">HDR</button>
+        <button class="mode" type="button" data-mode="NOCHE" role="tab">NOCHE</button>
+      </div>
+
+      <div class="controls">
+        <button id="galleryBtn" class="icon-btn gallery-btn" type="button" aria-label="Galería">
+          <span id="galleryThumb" class="gallery-thumb"></span>
+        </button>
+        <button id="shutterBtn" class="shutter" type="button" aria-label="Tomar foto">
+          <span class="shutter-inner"></span>
+        </button>
+        <button id="switchBtn" class="icon-btn" type="button" aria-label="Cambiar cámara">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2L8 6l4 4V7a5 5 0 0 1 4.9 4H19A7 7 0 0 0 12 5Zm0 14v3l4-4-4-4v3a5 5 0 0 1-4.9-4H5a7 7 0 0 0 7 7Z"/></svg>
+        </button>
+      </div>
+    </section>
+
+    <div id="processing" class="processing" hidden>
+      <div class="processing-card">
+        <div class="spinner"></div>
+        <p id="processText">Preparando…</p>
+      </div>
+    </div>
+
+    <div id="viewer" class="viewer" hidden>
+      <div class="viewer-card">
+        <img id="viewerImg" alt="Última foto de KAMERA" />
+        <div class="viewer-actions">
+          <button id="downloadBtn" type="button">Descargar</button>
+          <button id="shareBtn" type="button">Compartir</button>
+          <button id="closeViewer" type="button" aria-label="Cerrar">✕</button>
+        </div>
+      </div>
+    </div>
+  </main>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
