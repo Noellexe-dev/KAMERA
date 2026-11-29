@@ -232,10 +232,85 @@ html, body {
 
 .queue-badge[hidden] { display: none; }
 
+.tray {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  padding: calc(var(--safe-top) + 18px) 16px calc(var(--safe-bottom) + 18px);
+  background: rgba(4, 5, 7, 0.97);
+}
+
+.tray[hidden] { display: none; }
+
+.tray-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.tray-title { display: flex; flex-direction: column; gap: 3px; }
+.tray-title strong { font-size: 15px; letter-spacing: 0.16em; color: var(--gold); }
+.tray-title span { font-size: 11px; color: var(--muted); }
+
+.tray-grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  align-content: start;
+}
+
+.tray-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 48px 12px;
+}
+
+.tray-item {
+  position: relative;
+  aspect-ratio: 3 / 4;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #111;
+  padding: 0;
+  cursor: pointer;
+}
+
+.tray-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+.tray-item .tag {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(7, 8, 10, 0.78);
+  color: var(--white);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+
+.tray-item.is-pending .tag { color: var(--gold); }
+.tray-item.is-pending::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(7, 8, 10, 0.28);
+  pointer-events: none;
+}
+
 .viewer {
   position: absolute;
   inset: 0;
-  z-index: 7;
+  z-index: 9;
   display: grid;
   place-items: center;
   padding: 20px;
@@ -259,3 +334,6 @@ html, body {
 }
 
 .viewer-actions #closeViewer { flex: 0 0 52px; }
+.viewer-actions .danger { color: var(--danger); border-color: rgba(255, 138, 128, 0.35); }
+.viewer-actions button:disabled { opacity: 0.4; cursor: default; }
+

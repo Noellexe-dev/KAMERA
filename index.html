@@ -38,6 +38,7 @@
         <button class="mode" type="button" data-mode="AUTO" role="tab">AUTO</button>
         <button class="mode is-active" type="button" data-mode="HDR" role="tab" aria-selected="true">HDR</button>
         <button class="mode" type="button" data-mode="NOCHE" role="tab">NOCHE</button>
+        <button class="mode" type="button" data-mode="CINE" role="tab">CINE</button>
       </div>
 
       <div class="controls">
@@ -53,12 +54,24 @@
       </div>
     </section>
 
+    <div id="tray" class="tray" hidden>
+      <div class="tray-header">
+        <div class="tray-title">
+          <strong>Bandeja KAMERA</strong>
+          <span id="trayCount"></span>
+        </div>
+        <button id="closeTray" class="icon-btn" type="button" aria-label="Cerrar bandeja">✕</button>
+      </div>
+      <div id="trayGrid" class="tray-grid"></div>
+    </div>
+
     <div id="viewer" class="viewer" hidden>
       <div class="viewer-card">
         <img id="viewerImg" alt="Última foto de KAMERA" />
         <div class="viewer-actions">
           <button id="downloadBtn" type="button">Descargar</button>
           <button id="shareBtn" type="button">Compartir</button>
+          <button id="discardBtn" type="button" class="danger">Descartar</button>
           <button id="closeViewer" type="button" aria-label="Cerrar">✕</button>
         </div>
       </div>

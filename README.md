@@ -9,11 +9,15 @@ Cámara computational instalable: se abre como página, pide permiso de cámara 
 - Preview full-screen con tema oscuro y acento dorado.
 - Ráfaga de 3 o 5 tomas según capacidades del dispositivo.
 - Captura desde el elemento `<video>`: la foto sale con la **misma orientación y encuadre** que la vista previa (sin fotos giradas ni EXIF duplicado).
-- Fusión HDR por ganancias en espacio lineal + tone mapping ACES + conversión sRGB final en WebGL2.
+- Fusión HDR por ganancias en espacio lineal + tone mapping ACES sobre la **luminancia** + conversión sRGB final en WebGL2 (preserva el matiz, sin azules/morados artificiales).
+- Balance de blancos suave estimado en tonos medios y saturación con protección de piel (color natural y limpio estilo Pixel).
 - Alineado por traslación de los fotogramas antes de fusionar (menos fantasmas).
-- Levantamiento suave de sombras, saturación moderada y contrastes calmados (acabado natural estilo GCam).
+- Modo `CINE`: rango amplio, curva con toe/hombro y microcontraste, split toning frío-cálido muy sutil, atmósfera suave y piel respetada.
 - Procesado en cola en segundo plano: el obturador queda libre apenas se dispara; hasta 3 fotos esperando, con indicador de cola.
-- Modos `AUTO`, `HDR` y `NOCHE`.
+- **Bandeja de fotos**: cada disparo se registra al instante en IndexedDB con vista previa (`PROCESANDO`); al terminar se sustituye por la imagen final. Se abre con el botón de galería.
+- Desde la bandeja se abre cada foto y se decide: **Descargar**, **Compartir** o **Descartar**. Descartar una foto en procesamiento evita que reaparezca.
+- Pipeline optimizado para Galaxy A14: lienzos y texturas WebGL reutilizados, sin `ImageBitmap`, alineado en 56px, codificación JPEG 0.90 y miniaturas que leen solo la foto nueva.
+- Modos `AUTO`, `HDR`, `NOCHE` y `CINE`.
 - Galería local en IndexedDB, descarga y compartir.
 - Instalable desde Chrome Android (icono en pantalla de inicio) mediante `manifest.webmanifest` + service worker.
 - Deploy automático a GitHub Pages con GitHub Actions.

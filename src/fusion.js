@@ -22,6 +22,8 @@ uniform float u_gain4;
 uniform int u_count;
 uniform float u_sigma;
 uniform float u_mirror;
+uniform float u_cine;
+uniform vec3 u_wb;
 
 in vec2 v_uv;
 out vec4 fragColor;
@@ -38,12 +40,15 @@ vec3 toSRGB(vec3 c) {
   return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
 }
 
-vec3 aces(vec3 x) {
+// ACES aplicado a la luminancia: evita el giro de tono que produce
+// aplicar la curva por canal (azules y morados artificiales).
+float acesScalar(float x) {
   const float a = 2.51;
   const float b = 0.03;
   const float c = 2.43;
   const float d = 0.59;
   const float e = 0.14;
+  x = max(x, 0.0);
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
@@ -90,21 +95,62 @@ void main() {
     toLinear(fetch(0, uv + vec2(0.0, texel.y))) +
     toLinear(fetch(0, uv - vec2(0.0, texel.y)))
   ) * 0.25;
-  merged = max(merged + (center - blur) * 0.12, vec3(0.0));
 
-  float luma = luminance(merged);
-  merged = mix(vec3(luma), merged, 0.96);
+  // Balance de blancos muy suave, estimado en JS sobre tonos medios.
+  merged *= u_wb;
 
-  vec3 graded = aces(merged * 1.12);
-  graded = clamp((graded - 0.012) / 0.988, 0.0, 1.0);
+  float sharp = u_cine > 0.5 ? 0.18 : 0.12;
+  merged = max(merged + (center - blur) * sharp, vec3(0.0));
 
-  // Levanta las sombras sin levantar el negro: recupera detalle en ropa,
-  // cabello y fondos oscuros sin dejar la imagen grisácea.
+  // Atmósfera cine: halo apenas perceptible en las zonas iluminadas.
+  if (u_cine > 0.5) {
+    merged += max(blur - vec3(0.30), vec3(0.0)) * 0.030;
+  }
+
+  // Curva de luz sobre la luminancia y reescalado cromático: mantiene
+  // el matiz original mientras controla luces y sombras.
+  float Y = max(luminance(merged), 0.0001);
+  float exposure = u_cine > 0.5 ? 1.02 : 1.10;
+  float Yg = acesScalar(Y * exposure);
+  if (u_cine > 0.5) {
+    float s = 2.0 * Yg - 1.0;
+    Yg = clamp(Yg + 0.10 * (Yg - 0.5) * (1.0 - s * s), 0.0, 1.0);
+  }
+
+  vec3 graded = merged * (Yg / Y);
+  float highlightFade = smoothstep(0.45, 0.95, Yg);
+  graded = mix(graded, vec3(Yg), highlightFade * (u_cine > 0.5 ? 0.20 : 0.12));
+
+  float saturation = u_cine > 0.5 ? 0.94 : 0.985;
+  float warm = smoothstep(0.0, 0.12, graded.r - graded.b);
+  saturation = mix(saturation, saturation - 0.05, warm * 0.5);
+  graded = mix(vec3(luminance(graded)), graded, saturation);
+
+  // Tope suave de croma: evita azules y morados duros sin tocar tonos normales.
+  float chroma = max(max(graded.r, graded.g), graded.b) - min(min(graded.r, graded.g), graded.b);
+  float chromaCap = u_cine > 0.5 ? 0.52 : 0.62;
+  if (chroma > chromaCap) {
+    graded = mix(vec3(luminance(graded)), graded, chromaCap / chroma);
+  }
+
+  float blackPoint = u_cine > 0.5 ? 0.008 : 0.012;
+  graded = clamp((graded - blackPoint) / (1.0 - blackPoint), 0.0, 1.0);
   float shadow = pow(1.0 - clamp(luminance(graded), 0.0, 1.0), 3.0);
-  graded += vec3(0.020) * shadow;
+  graded += vec3(u_cine > 0.5 ? 0.012 : 0.018) * shadow;
+  float contrast = u_cine > 0.5 ? 1.02 : 1.01;
+  graded = clamp((graded - 0.5) * contrast + 0.5, 0.0, 1.0);
 
-  graded = clamp((graded - 0.5) * 1.02 + 0.5, 0.0, 1.0);
-  fragColor = vec4(toSRGB(clamp(graded, 0.0, 1.0)), 1.0);
+  vec3 srgb = toSRGB(clamp(graded, 0.0, 1.0));
+
+  // Split toning cine: frío en sombras, cálido en luces, casi imperceptible.
+  if (u_cine > 0.5) {
+    float sl = dot(srgb, vec3(0.299, 0.587, 0.114));
+    vec3 tint = vec3(-0.003, 0.001, 0.008) * pow(1.0 - sl, 2.0)
+              + vec3(0.008, 0.003, -0.003) * pow(sl, 2.0);
+    srgb = clamp(srgb + tint, 0.0, 1.0);
+  }
+
+  fragColor = vec4(srgb, 1.0);
 }`;
 
 function compileShader(gl, type, source) {
@@ -125,6 +171,7 @@ export class HdrFuser {
     this.gl = null;
     this.program = null;
     this.uniforms = {};
+    this.textures = [];
   }
 
   init(width, height) {
@@ -166,12 +213,25 @@ export class HdrFuser {
     const names = [
       'u_tex0', 'u_tex1', 'u_tex2', 'u_tex3', 'u_tex4',
       'u_gain0', 'u_gain1', 'u_gain2', 'u_gain3', 'u_gain4',
-      'u_count', 'u_sigma', 'u_mirror'
+      'u_count', 'u_sigma', 'u_mirror', 'u_cine', 'u_wb'
     ];
     for (const name of names) this.uniforms[name] = gl.getUniformLocation(this.program, name);
+
+    // Texturas permanentes: se rellenan cada foto sin crear/destruir objetos GL.
+    this.textures = [];
+    for (let i = 0; i < 5; i++) {
+      const texture = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      this.textures.push(texture);
+    }
   }
 
-  fuse(frames, gains, { sigma = 0.20, mirror = false } = {}) {
+  fuse(frames, gains, { sigma = 0.20, mirror = false, cine = false, wb = [1, 1, 1] } = {}) {
     if (!this.gl || !this.canvas) throw new Error('HdrFuser no inicializado');
     if (frames.length === 0 || frames.length > 5) throw new Error('Se requieren entre 1 y 5 fotogramas');
 
@@ -180,35 +240,32 @@ export class HdrFuser {
     gl.useProgram(this.program);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
 
-    const textures = [];
-    for (let i = 0; i < frames.length; i++) {
-      const texture = gl.createTexture();
+    for (let i = 0; i < 5; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frames[i]);
+      gl.bindTexture(gl.TEXTURE_2D, this.textures[i]);
+      if (i < frames.length) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frames[i]);
+      }
       gl.uniform1i(this.uniforms[`u_tex${i}`], i);
       gl.uniform1f(this.uniforms[`u_gain${i}`], gains[i] ?? 1);
-      textures.push(texture);
     }
 
     gl.uniform1i(this.uniforms.u_count, frames.length);
     gl.uniform1f(this.uniforms.u_sigma, sigma);
     gl.uniform1f(this.uniforms.u_mirror, mirror ? 1 : 0);
+    gl.uniform1f(this.uniforms.u_cine, cine ? 1 : 0);
+    gl.uniform3f(this.uniforms.u_wb, wb[0] ?? 1, wb[1] ?? 1, wb[2] ?? 1);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-    for (const texture of textures) gl.deleteTexture(texture);
     return this.canvas;
   }
 
   destroy() {
     if (this.program && this.gl) this.gl.deleteProgram(this.program);
+    if (this.gl && this.textures.length) this.gl.deleteTextures(this.textures);
     this.program = null;
     this.gl = null;
     this.canvas = null;
     this.uniforms = {};
+    this.textures = [];
   }
 }

@@ -1,5 +1,5 @@
 import { HdrFuser } from './fusion.js';
-import { savePhoto, listPhotos } from './storage.js';
+import { savePendingPhoto, finalizePhoto, listPhotos, getPhoto, deletePhoto } from './storage.js';
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -15,17 +15,25 @@ const ui = {
   galleryBtn: $('#galleryBtn'),
   galleryThumb: $('#galleryThumb'),
   switchBtn: $('#switchBtn'),
+  tray: $('#tray'),
+  trayGrid: $('#trayGrid'),
+  trayCount: $('#trayCount'),
+  closeTray: $('#closeTray'),
   viewer: $('#viewer'),
   viewerImg: $('#viewerImg'),
   closeViewer: $('#closeViewer'),
   downloadBtn: $('#downloadBtn'),
-  shareBtn: $('#shareBtn')
+  shareBtn: $('#shareBtn'),
+  discardBtn: $('#discardBtn')
 };
 
+// Cada modo define su rango de ganancias; se interpola según el número
+// real de tomas para que el A14 (3 tomas) también cubra sombras y luces.
 const MODES = {
-  AUTO: { frames: 3, gains: [0.9, 1.0, 1.12], sigma: 0.20 },
-  HDR: { frames: 5, gains: [0.7, 0.85, 1.0, 1.2, 1.45], sigma: 0.20 },
-  NOCHE: { frames: 5, gains: [0.6, 0.8, 1.0, 1.25, 1.55], sigma: 0.18 }
+  AUTO: { frames: 3, low: 0.90, high: 1.12, sigma: 0.20 },
+  HDR: { frames: 5, low: 0.70, high: 1.45, sigma: 0.20 },
+  NOCHE: { frames: 5, low: 0.60, high: 1.55, sigma: 0.18 },
+  CINE: { frames: 5, low: 0.72, high: 1.40, sigma: 0.22 }
 };
 
 const MAX_PENDING = 3;
@@ -53,10 +61,11 @@ const state = {
   statusTimer: 0,
   galleryUrl: null,
   viewerUrl: null,
-  lastBlob: null,
-  lastId: 0,
+  viewerPhoto: null,
+  trayUrls: [],
   queue: Promise.resolve(),
-  pending: 0
+  pending: 0,
+  canvasPool: []
 };
 
 function setStatus(message, isError = false) {
@@ -74,13 +83,32 @@ function updateQueueBadge() {
     : `${state.pending} fotos en cola`;
 }
 
-function disposeFrame(frame) {
-  if (frame && typeof frame.close === 'function') frame.close();
+function bitmapsForMode() {
+  return Math.min(MODES[state.mode].frames, state.profile.burst);
 }
 
-// Geometría basada en lo que el usuario VE, no en los metadatos del sensor.
-// Reproduce el recorte `object-fit: cover` de la vista previa para que la
-// foto final tenga exactamente la misma orientación y el mismo encuadre.
+// Reutilización de lienzos: evita crear y liberar buffers cada foto.
+function acquireCanvas(width, height) {
+  const index = state.canvasPool.findIndex((canvas) => canvas.width === width && canvas.height === height);
+  if (index >= 0) return state.canvasPool.splice(index, 1)[0];
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+function releaseCanvas(canvas) {
+  if (canvas && state.canvasPool.length < 12) state.canvasPool.push(canvas);
+}
+
+function disposeFrame(frame) {
+  if (!frame) return;
+  if (frame instanceof HTMLCanvasElement) releaseCanvas(frame);
+  else if (typeof frame.close === 'function') frame.close();
+}
+
+// Geometría basada en lo que el usuario VE. Reproduce el recorte
+// `object-fit: cover` del visor para que la foto tenga el mismo encuadre.
 function frameGeometry() {
   const vw = ui.viewfinder.videoWidth || 1280;
   const vh = ui.viewfinder.videoHeight || 720;
@@ -131,21 +159,108 @@ function waitForNextFrame() {
   });
 }
 
-// drawImage(video) dibuja el fotograma ya rotado tal como se muestra en
-// pantalla: elimina el problema de fotos giradas/de cabeza y del EXIF doble.
-async function grabFrame(geometry) {
+// Sin ImageBitmap: el lienzo se sube directamente a WebGL. Menos copias.
+function grabFrame(geometry) {
   const { fullW, fullH, sx, sy, cropW, cropH, w, h } = geometry;
-  const full = document.createElement('canvas');
-  full.width = fullW;
-  full.height = fullH;
+  const full = acquireCanvas(fullW, fullH);
   full.getContext('2d').drawImage(ui.viewfinder, 0, 0, fullW, fullH);
+  const out = acquireCanvas(w, h);
+  out.getContext('2d').drawImage(full, sx, sy, cropW, cropH, 0, 0, w, h);
+  releaseCanvas(full);
+  return out;
+}
 
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  canvas.getContext('2d').drawImage(full, sx, sy, cropW, cropH, 0, 0, w, h);
-  if (typeof createImageBitmap === 'function') return createImageBitmap(canvas);
-  return canvas;
+// Miniatura en escala de grises + balance de blancos en una sola lectura.
+function frameStats(frame, size = 56) {
+  const canvas = acquireCanvas(size, size);
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.drawImage(frame, 0, 0, size, size);
+  const pixels = context.getImageData(0, 0, size, size).data;
+  const gray = new Uint8Array(size * size);
+  let sr = 0;
+  let sg = 0;
+  let sb = 0;
+  let weightSum = 0;
+
+  for (let index = 0; index < gray.length; index++) {
+    const r = pixels[index * 4];
+    const g = pixels[index * 4 + 1];
+    const b = pixels[index * 4 + 2];
+    const y = (r * 77 + g * 150 + b * 29) >> 8;
+    gray[index] = y;
+    const weight = 1 - Math.abs(y - 128) / 128;
+    if (weight <= 0) continue;
+    sr += r * weight;
+    sg += g * weight;
+    sb += b * weight;
+    weightSum += weight;
+  }
+  releaseCanvas(canvas);
+
+  const means = [sr / weightSum, sg / weightSum, sb / weightSum];
+  const average = (means[0] + means[1] + means[2]) / 3;
+  const wb = means.map((value) => {
+    const capped = Math.min(1.06, Math.max(0.94, average / Math.max(value, 1)));
+    return 1 + (capped - 1) * 0.55;
+  });
+  return { gray, size, wb };
+}
+
+function bestOffset(reference, candidate, size) {
+  let best = { dx: 0, dy: 0, score: Infinity };
+  const border = 5;
+  for (let dy = -4; dy <= 4; dy++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      let total = 0;
+      let count = 0;
+      for (let y = border; y < size - border; y += 2) {
+        for (let x = border; x < size - border; x += 2) {
+          const cx = x + dx;
+          const cy = y + dy;
+          if (cx < 0 || cy < 0 || cx >= size || cy >= size) continue;
+          total += Math.abs(reference[y * size + x] - candidate[cy * size + cx]);
+          count++;
+        }
+      }
+      const score = total / Math.max(count, 1);
+      if (score < best.score) best = { dx, dy, score };
+    }
+  }
+  return best;
+}
+
+function alignFrames(frames, retained, reference) {
+  if (frames.length < 2) return frames;
+  const aligned = [frames[0]];
+
+  for (let index = 1; index < frames.length; index++) {
+    const stats = frameStats(frames[index], reference.size);
+    const { dx, dy } = bestOffset(reference.gray, stats.gray, reference.size);
+    if (dx === 0 && dy === 0) {
+      aligned.push(frames[index]);
+      continue;
+    }
+    const shifted = acquireCanvas(frames[index].width, frames[index].height);
+    const context = shifted.getContext('2d');
+    const bleed = Math.max(2, Math.round(shifted.width * 0.012));
+    context.drawImage(
+      frames[index],
+      -dx - bleed,
+      -dy - bleed,
+      shifted.width + bleed * 2,
+      shifted.height + bleed * 2
+    );
+    retained.push(shifted);
+    aligned.push(shifted);
+  }
+  return aligned;
+}
+
+function gainsFor(count, low, high) {
+  if (count <= 1) return [1];
+  const base = Math.log(low);
+  const span = Math.log(high) - base;
+  return Array.from({ length: count }, (_, index) => Math.exp(base + span * index / (count - 1)));
 }
 
 function getFuser(width, height) {
@@ -198,7 +313,7 @@ async function startCamera() {
   state.track = state.stream.getVideoTracks()[0];
   ui.viewfinder.classList.toggle('mirror', state.facing === 'user');
   updateCapabilities();
-  setStatus(`Adaptado · ${state.profile.maxSide}px · ${Math.min(MODES[state.mode].frames, state.profile.burst)} tomas`);
+  setStatus(`Adaptado · ${state.profile.maxSide}px · ${bitmapsForMode()} tomas`);
 }
 
 function updateCapabilities() {
@@ -219,95 +334,54 @@ async function toggleTorch() {
   }
 }
 
-async function grayThumbnail(frame, size = 64) {
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const context = canvas.getContext('2d', { willReadFrequently: true });
-  context.drawImage(frame, 0, 0, size, size);
-  const pixels = context.getImageData(0, 0, size, size).data;
-  const gray = new Uint8Array(size * size);
-  for (let index = 0; index < gray.length; index++) {
-    gray[index] = (pixels[index * 4] * 77 + pixels[index * 4 + 1] * 150 + pixels[index * 4 + 2] * 29) >> 8;
-  }
-  return gray;
-}
-
-function bestOffset(reference, candidate, size = 64) {
-  let best = { dx: 0, dy: 0, score: Infinity };
-  const border = 5;
-  for (let dy = -4; dy <= 4; dy++) {
-    for (let dx = -4; dx <= 4; dx++) {
-      let total = 0;
-      let count = 0;
-      for (let y = border; y < size - border; y += 2) {
-        for (let x = border; x < size - border; x += 2) {
-          const cx = x + dx;
-          const cy = y + dy;
-          if (cx < 0 || cy < 0 || cx >= size || cy >= size) continue;
-          total += Math.abs(reference[y * size + x] - candidate[cy * size + cx]);
-          count++;
-        }
-      }
-      const score = total / Math.max(count, 1);
-      if (score < best.score) best = { dx, dy, score };
-    }
-  }
-  return best;
-}
-
-async function alignFrames(frames, retained) {
-  if (frames.length < 2) return frames;
-  const reference = await grayThumbnail(frames[0]);
-  const aligned = [frames[0]];
-
-  for (let index = 1; index < frames.length; index++) {
-    const thumbnail = await grayThumbnail(frames[index]);
-    const { dx, dy } = bestOffset(reference, thumbnail);
-    if (dx === 0 && dy === 0) {
-      aligned.push(frames[index]);
-      continue;
-    }
-    const canvas = document.createElement('canvas');
-    canvas.width = frames[index].width;
-    canvas.height = frames[index].height;
-    const context = canvas.getContext('2d');
-    const bleed = Math.max(2, Math.round(canvas.width * 0.012));
-    context.drawImage(
-      frames[index],
-      -dx - bleed,
-      -dy - bleed,
-      canvas.width + bleed * 2,
-      canvas.height + bleed * 2
-    );
-    const shifted = typeof createImageBitmap === 'function'
-      ? await createImageBitmap(canvas)
-      : canvas;
-    retained.push(shifted);
-    aligned.push(shifted);
-  }
-  return aligned;
+function makeThumb(frame, size = 180) {
+  const canvas = acquireCanvas(size, size);
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#111';
+  context.fillRect(0, 0, size, size);
+  const scale = Math.min(size / frame.width, size / frame.height);
+  const width = Math.max(1, Math.round(frame.width * scale));
+  const height = Math.max(1, Math.round(frame.height * scale));
+  context.drawImage(frame, (size - width) / 2, (size - height) / 2, width, height);
+  return canvas;
 }
 
 async function processJob(job) {
-  const { frames, gains, sigma, mirror, mode, width, height } = job;
+  const { frames, reference, gains, sigma, mirror, cine, mode, width, height } = job;
   const alignedExtra = [];
+  let photoId = 0;
 
   try {
-    const aligned = await alignFrames(frames, alignedExtra);
-    const fusedFrames = [...new Set(aligned)];
-    const mergedGains = gains.slice(0, fusedFrames.length);
-    while (mergedGains.length < fusedFrames.length) mergedGains.push(1);
+    // Registro inmediato: aunque se cierre la app, la foto ya está en la bandeja.
+    const thumb = makeThumb(frames[0]);
+    const preview = await canvasToBlob(thumb, 'image/jpeg', 0.65);
+    releaseCanvas(thumb);
+    photoId = await savePendingPhoto(preview, { mode, width, height });
+    await refreshTray();
 
-    const merged = getFuser(width, height).fuse(fusedFrames, mergedGains, { sigma, mirror });
-    const blob = await canvasToBlob(merged, 'image/jpeg', 0.94);
-    const id = await savePhoto(blob, { mode, width, height });
-    state.lastBlob = blob;
-    state.lastId = id;
-    await renderGallery();
+    const aligned = alignFrames(frames, alignedExtra, reference);
+    const fusedFrames = [...new Set(aligned)];
+    const merged = getFuser(width, height).fuse(fusedFrames, gains.slice(0, fusedFrames.length), {
+      sigma,
+      mirror,
+      cine,
+      wb: reference.wb
+    });
+    const blob = await canvasToBlob(merged, 'image/jpeg', 0.90);
+    const savedId = await finalizePhoto(photoId, blob, { mode, width, height });
+    if (!savedId) {
+      setStatus('Foto descartada mientras se procesaba');
+      return;
+    }
+    setGalleryThumb(blob);
+    await refreshTray();
+    if (!ui.viewer.hidden && state.viewerPhoto?.id === photoId) {
+      openViewer(await getPhoto(photoId));
+    }
     setStatus(`Foto lista · ${mode}`);
   } catch (error) {
     setStatus(`Error al procesar: ${error.message}`, true);
+    if (photoId) await refreshTray().catch(() => {});
   } finally {
     [...new Set([...frames, ...alignedExtra])].forEach(disposeFrame);
   }
@@ -325,8 +399,7 @@ function enqueue(job) {
     });
 }
 
-// Solo adquiere los fotogramas: en cuanto los tiene, libera la cámara y
-// devuelve el control. El alineado, la fusión y el guardado van en cola.
+// El obturador solo captura los fotogramas; el resto va en cola.
 async function capture() {
   if (state.capturing || !state.stream) return;
   if (state.pending >= MAX_PENDING) {
@@ -336,26 +409,29 @@ async function capture() {
 
   state.capturing = true;
   const config = MODES[state.mode];
-  const frameCount = Math.min(config.frames, state.profile.burst);
+  const frameCount = bitmapsForMode();
   const geometry = frameGeometry();
   const frames = [];
 
   try {
     for (let index = 0; index < frameCount; index++) {
       if (index > 0) await waitForNextFrame();
-      frames.push(await grabFrame(geometry));
+      frames.push(grabFrame(geometry));
     }
 
+    const reference = frameStats(frames[0]);
     enqueue({
       frames: frames.slice(),
-      gains: config.gains.slice(0, frameCount),
+      reference,
+      gains: gainsFor(frameCount, config.low, config.high),
       sigma: config.sigma,
       mirror: ui.viewfinder.classList.contains('mirror'),
+      cine: state.mode === 'CINE',
       mode: state.mode,
       width: geometry.w,
       height: geometry.h
     });
-    frames.length = 0; // La cola toma posesión de estos fotogramas.
+    frames.length = 0; // La cola toma posesión de los lienzos.
     setStatus(`Capturada · procesando en segundo plano (${state.pending} en cola)`);
   } catch (error) {
     setStatus(`Error al capturar: ${error.message}`, true);
@@ -365,22 +441,87 @@ async function capture() {
   }
 }
 
+function setGalleryThumb(blob) {
+  if (state.galleryUrl) URL.revokeObjectURL(state.galleryUrl);
+  state.galleryUrl = URL.createObjectURL(blob);
+  ui.galleryThumb.style.backgroundImage = `url(${state.galleryUrl})`;
+}
+
 async function renderGallery() {
   if (state.galleryUrl) URL.revokeObjectURL(state.galleryUrl);
   state.galleryUrl = null;
   const photos = await listPhotos(6);
-  if (photos.length) {
-    state.galleryUrl = URL.createObjectURL(photos[0].blob);
-    ui.galleryThumb.style.backgroundImage = `url(${state.galleryUrl})`;
+  const latest = photos.find((photo) => photo.blob) ?? photos[0];
+  if (latest?.blob ?? latest?.preview) {
+    setGalleryThumb(latest.blob ?? latest.preview);
   } else {
     ui.galleryThumb.style.backgroundImage = 'none';
   }
 }
 
-function showResult(blob) {
+function clearTrayUrls() {
+  state.trayUrls.forEach((url) => URL.revokeObjectURL(url));
+  state.trayUrls = [];
+}
+
+async function refreshTray() {
+  if (ui.tray.hidden) return;
+  const photos = await listPhotos(60);
+  clearTrayUrls();
+  ui.trayGrid.replaceChildren();
+  ui.trayCount.textContent = `${photos.length} foto${photos.length === 1 ? '' : 's'} en la bandeja`;
+
+  if (!photos.length) {
+    const empty = document.createElement('p');
+    empty.className = 'tray-empty';
+    empty.textContent = 'Todavía no hay fotos. Toca el obturador para empezar.';
+    ui.trayGrid.appendChild(empty);
+    return;
+  }
+
+  for (const photo of photos) {
+    const source = photo.blob ?? photo.preview;
+    if (!source) continue;
+    const url = URL.createObjectURL(source);
+    state.trayUrls.push(url);
+
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    tile.className = 'tray-item';
+    const pending = photo.status === 'pending';
+    if (pending) tile.classList.add('is-pending');
+
+    const image = document.createElement('img');
+    image.src = url;
+    image.alt = `Foto ${photo.mode}`;
+    image.loading = 'lazy';
+
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = pending ? 'PROCESANDO' : photo.mode;
+
+    tile.append(image, tag);
+    tile.addEventListener('click', () => openViewer(photo));
+    ui.trayGrid.appendChild(tile);
+  }
+}
+
+async function openTray() {
+  ui.tray.hidden = false;
+  await refreshTray();
+}
+
+function openViewer(photo) {
+  const source = photo?.blob ?? photo?.preview;
+  if (!source) return;
+  state.viewerPhoto = photo;
   if (state.viewerUrl) URL.revokeObjectURL(state.viewerUrl);
-  state.viewerUrl = URL.createObjectURL(blob);
+  state.viewerUrl = URL.createObjectURL(source);
   ui.viewerImg.src = state.viewerUrl;
+  const pending = photo.status === 'pending';
+  ui.downloadBtn.disabled = pending;
+  ui.shareBtn.disabled = pending;
+  ui.discardBtn.disabled = false;
   ui.viewer.hidden = false;
 }
 
@@ -417,23 +558,37 @@ ui.modes.addEventListener('click', (event) => {
     item.classList.toggle('is-active', active);
     item.setAttribute('aria-selected', String(active));
   });
-  setStatus(`Modo ${state.mode} · ${Math.min(MODES[state.mode].frames, state.profile.burst)} tomas`);
+  setStatus(`Modo ${state.mode} · ${bitmapsForMode()} tomas`);
 });
 
 ui.shutterBtn.addEventListener('click', capture);
 ui.flashBtn.addEventListener('click', toggleTorch);
 ui.galleryBtn.addEventListener('click', () => {
-  if (state.lastBlob) showResult(state.lastBlob);
-  else setStatus('Todavía no hay fotos en KAMERA');
+  openTray().catch((error) => setStatus(`No se pudo abrir la bandeja: ${error.message}`, true));
 });
+ui.closeTray.addEventListener('click', () => { ui.tray.hidden = true; });
 ui.switchBtn.addEventListener('click', async () => {
   state.facing = state.facing === 'environment' ? 'user' : 'environment';
   await startCamera();
 });
 
 ui.closeViewer.addEventListener('click', () => { ui.viewer.hidden = true; });
-ui.downloadBtn.addEventListener('click', () => state.lastBlob && downloadBlob(state.lastBlob));
-ui.shareBtn.addEventListener('click', () => state.lastBlob && shareBlob(state.lastBlob));
+ui.downloadBtn.addEventListener('click', () => state.viewerPhoto?.blob && downloadBlob(state.viewerPhoto.blob));
+ui.shareBtn.addEventListener('click', () => state.viewerPhoto?.blob && shareBlob(state.viewerPhoto.blob));
+ui.discardBtn.addEventListener('click', async () => {
+  const photo = state.viewerPhoto;
+  if (!photo) return;
+  try {
+    await deletePhoto(photo.id);
+    ui.viewer.hidden = true;
+    state.viewerPhoto = null;
+    await refreshTray();
+    await renderGallery();
+    setStatus('Foto descartada');
+  } catch (error) {
+    setStatus(`No se pudo descartar: ${error.message}`, true);
+  }
+});
 
 ui.installBtn.addEventListener('click', async () => {
   if (!state.installPrompt) {
