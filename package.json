@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "description": "KAMERA - cámara computational instalable (PWA)",
+  "homepage": "https://noellexe-dev.github.io/KAMERA/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Noellexe-dev/KAMERA.git"
+  },
   "scripts": {
     "icons": "node scripts/generate-icons.mjs"
   }
