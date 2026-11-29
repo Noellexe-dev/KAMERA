@@ -30,6 +30,14 @@ float luminance(vec3 c) {
   return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
+vec3 toLinear(vec3 c) {
+  return pow(c, vec3(2.2));
+}
+
+vec3 toSRGB(vec3 c) {
+  return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
 vec3 aces(vec3 x) {
   const float a = 2.51;
   const float b = 0.03;
@@ -64,18 +72,18 @@ void main() {
 
   for (int i = 0; i < 5; i++) {
     if (i >= u_count) break;
-    vec3 sampleColor = min(fetch(i, uv) * gainAt(i), vec3(1.0));
+    vec3 sampleColor = min(toLinear(fetch(i, uv)) * gainAt(i), vec3(1.0));
     float l = clamp(luminance(sampleColor), 0.0, 1.0);
-    float wellExposed = exp(-pow((l - 0.55) / u_sigma, 2.0));
-    float weight = wellExposed / (0.35 + l);
+    float wellExposed = exp(-pow((l - 0.22) / u_sigma, 2.0));
+    float weight = wellExposed / (0.12 + l);
     accumulated += sampleColor * weight;
     weightSum += weight;
   }
 
   vec3 merged = accumulated / max(weightSum, 0.0001);
   float luma = luminance(merged);
-  merged = mix(vec3(luma), merged, 1.12);
-  fragColor = vec4(aces(merged * 1.08), 1.0);
+  merged = mix(vec3(luma), merged, 1.05);
+  fragColor = vec4(toSRGB(aces(merged * 1.25)), 1.0);
 }`;
 
 function compileShader(gl, type, source) {
@@ -142,7 +150,7 @@ export class HdrFuser {
     for (const name of names) this.uniforms[name] = gl.getUniformLocation(this.program, name);
   }
 
-  fuse(frames, gains, { sigma = 0.24, mirror = false } = {}) {
+  fuse(frames, gains, { sigma = 0.20, mirror = false } = {}) {
     if (!this.gl || !this.canvas) throw new Error('HdrFuser no inicializado');
     if (frames.length === 0 || frames.length > 5) throw new Error('Se requieren entre 1 y 5 fotogramas');
 

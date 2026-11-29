@@ -1,4 +1,4 @@
-const CACHE = 'kamera-v2';
+const CACHE = 'kamera-v3';
 const ASSETS = [
   './',
   './index.html',

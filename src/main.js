@@ -24,9 +24,9 @@ const ui = {
 };
 
 const MODES = {
-  AUTO: { frames: 3, gains: [0.85, 1.0, 1.18], sigma: 0.30 },
-  HDR: { frames: 5, gains: [0.55, 0.78, 1.0, 1.32, 1.75], sigma: 0.24 },
-  NOCHE: { frames: 5, gains: [0.5, 0.75, 1.05, 1.45, 2.0], sigma: 0.22 }
+  AUTO: { frames: 3, gains: [0.9, 1.0, 1.12], sigma: 0.20 },
+  HDR: { frames: 5, gains: [0.7, 0.85, 1.0, 1.2, 1.45], sigma: 0.20 },
+  NOCHE: { frames: 5, gains: [0.55, 0.75, 1.0, 1.3, 1.7], sigma: 0.18 }
 };
 
 function detectProfile() {
@@ -34,8 +34,8 @@ function detectProfile() {
   const cores = navigator.hardwareConcurrency ?? 4;
   const capable = memory >= 6 && cores >= 6;
   return {
-    maxSide: capable ? 1600 : 1200,
-    bufferSide: capable ? 900 : 700,
+    maxSide: capable ? 2560 : 1920,
+    bufferSide: 640,
     burst: capable ? 5 : 3,
     useImageCapture: typeof window.ImageCapture === 'function'
   };
@@ -256,6 +256,76 @@ async function grabFreshFrame(width, height) {
   return toFrame(ui.viewfinder, width, height);
 }
 
+async function grayThumbnail(frame, size = 64) {
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.drawImage(frame, 0, 0, size, size);
+  const pixels = context.getImageData(0, 0, size, size).data;
+  const gray = new Uint8Array(size * size);
+  for (let index = 0; index < gray.length; index++) {
+    gray[index] = (pixels[index * 4] * 77 + pixels[index * 4 + 1] * 150 + pixels[index * 4 + 2] * 29) >> 8;
+  }
+  return gray;
+}
+
+function bestOffset(reference, candidate, size = 64) {
+  let best = { dx: 0, dy: 0, score: Infinity };
+  const border = 5;
+  for (let dy = -4; dy <= 4; dy++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      let total = 0;
+      let count = 0;
+      for (let y = border; y < size - border; y += 2) {
+        for (let x = border; x < size - border; x += 2) {
+          const cx = x + dx;
+          const cy = y + dy;
+          if (cx < 0 || cy < 0 || cx >= size || cy >= size) continue;
+          total += Math.abs(reference[y * size + x] - candidate[cy * size + cx]);
+          count++;
+        }
+      }
+      const score = total / Math.max(count, 1);
+      if (score < best.score) best = { dx, dy, score };
+    }
+  }
+  return best;
+}
+
+async function alignFrames(frames, retained) {
+  if (frames.length < 2) return frames;
+  const reference = await grayThumbnail(frames[0]);
+  const aligned = [frames[0]];
+
+  for (let index = 1; index < frames.length; index++) {
+    const thumbnail = await grayThumbnail(frames[index]);
+    const { dx, dy } = bestOffset(reference, thumbnail);
+    if (dx === 0 && dy === 0) {
+      aligned.push(frames[index]);
+      continue;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = frames[index].width;
+    canvas.height = frames[index].height;
+    const context = canvas.getContext('2d');
+    const bleed = Math.max(2, Math.round(canvas.width * 0.012));
+    context.drawImage(
+      frames[index],
+      -dx - bleed,
+      -dy - bleed,
+      canvas.width + bleed * 2,
+      canvas.height + bleed * 2
+    );
+    const shifted = typeof createImageBitmap === 'function'
+      ? await createImageBitmap(canvas)
+      : canvas;
+    retained.push(shifted);
+    aligned.push(shifted);
+  }
+  return aligned;
+}
+
 async function capture() {
   if (state.busy || !state.stream) return;
   state.busy = true;
@@ -265,16 +335,10 @@ async function capture() {
   const frameCount = Math.min(config.frames, state.profile.burst);
   const { w, h } = processingSize();
   const frames = [];
+  const alignedExtra = [];
 
   try {
-    showProcessing(`Preparando ${frameCount} tomas…`);
-    const preCount = Math.min(3, Math.max(0, frameCount - 2));
-    const bufferedFrames = preCount > 0 ? state.buffer.splice(-preCount) : [];
-    for (const buffered of bufferedFrames) {
-      frames.push(await toFrame(buffered, w, h));
-      disposeFrame(buffered);
-    }
-
+    showProcessing(`Capturando ${frameCount} tomas…`);
     while (frames.length < frameCount) {
       const frame = await grabFreshFrame(w, h);
       if (frame) frames.push(frame);
@@ -284,16 +348,18 @@ async function capture() {
 
     if (frames.length < 2) throw new Error('No se capturaron suficientes fotogramas');
 
-    showProcessing('Alineando y fusionando…');
+    showProcessing('Alineando…');
+    const aligned = await alignFrames(frames, alignedExtra);
+    const fusedFrames = [...new Set(aligned)];
+
+    showProcessing('Fusionando…');
     await delay(30);
-    const gains = config.gains.slice(0, frames.length);
-    while (gains.length < frames.length) gains.push(1);
-    const merged = getFuser(w, h).fuse(frames, gains, {
+    const gains = config.gains.slice(0, fusedFrames.length);
+    while (gains.length < fusedFrames.length) gains.push(1);
+    const merged = getFuser(w, h).fuse(fusedFrames, gains, {
       sigma: config.sigma,
       mirror: state.facing === 'user'
     });
-    frames.forEach(disposeFrame);
-    frames.length = 0;
 
     showProcessing('Guardando…');
     const blob = await canvasToBlob(merged, 'image/jpeg', 0.94);
@@ -306,7 +372,7 @@ async function capture() {
   } catch (error) {
     setStatus(`Error: ${error.message}`, true);
   } finally {
-    frames.forEach(disposeFrame);
+    [...new Set([...frames, ...alignedExtra])].forEach(disposeFrame);
     state.busy = false;
     ui.shutterBtn.disabled = false;
     hideProcessing();

@@ -9,7 +9,9 @@ Cámara computational instalable: se abre como página, pide permiso de cámara 
 - Preview full-screen con tema oscuro y acento dorado.
 - Buffer circular de los últimos fotogramas (“disparo desde que se abre”).
 - Ráfaga de 3 o 5 tomas según capacidades del dispositivo.
-- Fusión HDR por ganancias + tone mapping ACES en WebGL2.
+- Fusión HDR por ganancias en espacio lineal + tone mapping ACES + conversión sRGB final en WebGL2.
+- Alineado por traslación de los fotogramas antes de fusionar (menos fantasmas).
+- La fusión usa solo tomas completas del sensor; el buffer previo queda para vista previa inmediata.
 - Modos `AUTO`, `HDR` y `NOCHE`.
 - Galería local en IndexedDB, descarga y compartir.
 - Instalable desde Chrome Android (icono en pantalla de inicio) mediante `manifest.webmanifest` + service worker.
