@@ -33,8 +33,12 @@ function runTransaction(mode, work) {
   }));
 }
 
+let lastId = 0;
+
 export async function savePhoto(blob, meta = {}) {
-  const id = Date.now();
+  // ID monotónico: varias fotos en el mismo milisegundo no se sobrescriben.
+  const id = Math.max(Date.now(), lastId + 1);
+  lastId = id;
   await runTransaction('readwrite', (store) => store.put({
     id,
     blob,

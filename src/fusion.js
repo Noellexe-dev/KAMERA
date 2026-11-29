@@ -93,12 +93,18 @@ void main() {
   merged = max(merged + (center - blur) * 0.12, vec3(0.0));
 
   float luma = luminance(merged);
-  merged = mix(vec3(luma), merged, 1.05);
+  merged = mix(vec3(luma), merged, 0.96);
 
-  vec3 graded = aces(merged * 1.18);
-  graded = clamp((graded - 0.015) / 0.985, 0.0, 1.0);
-  graded = clamp((graded - 0.5) * 1.06 + 0.5, 0.0, 1.0);
-  fragColor = vec4(toSRGB(graded), 1.0);
+  vec3 graded = aces(merged * 1.12);
+  graded = clamp((graded - 0.012) / 0.988, 0.0, 1.0);
+
+  // Levanta las sombras sin levantar el negro: recupera detalle en ropa,
+  // cabello y fondos oscuros sin dejar la imagen grisácea.
+  float shadow = pow(1.0 - clamp(luminance(graded), 0.0, 1.0), 3.0);
+  graded += vec3(0.020) * shadow;
+
+  graded = clamp((graded - 0.5) * 1.02 + 0.5, 0.0, 1.0);
+  fragColor = vec4(toSRGB(clamp(graded, 0.0, 1.0)), 1.0);
 }`;
 
 function compileShader(gl, type, source) {

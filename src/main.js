@@ -9,13 +9,12 @@ const ui = {
   installBar: $('#installBar'),
   installBtn: $('#installBtn'),
   status: $('#status'),
+  queueBadge: $('#queueBadge'),
   modes: $('#modes'),
   shutterBtn: $('#shutterBtn'),
   galleryBtn: $('#galleryBtn'),
   galleryThumb: $('#galleryThumb'),
   switchBtn: $('#switchBtn'),
-  processing: $('#processing'),
-  processText: $('#processText'),
   viewer: $('#viewer'),
   viewerImg: $('#viewerImg'),
   closeViewer: $('#closeViewer'),
@@ -26,8 +25,10 @@ const ui = {
 const MODES = {
   AUTO: { frames: 3, gains: [0.9, 1.0, 1.12], sigma: 0.20 },
   HDR: { frames: 5, gains: [0.7, 0.85, 1.0, 1.2, 1.45], sigma: 0.20 },
-  NOCHE: { frames: 5, gains: [0.55, 0.75, 1.0, 1.3, 1.7], sigma: 0.18 }
+  NOCHE: { frames: 5, gains: [0.6, 0.8, 1.0, 1.25, 1.55], sigma: 0.18 }
 };
+
+const MAX_PENDING = 3;
 
 function detectProfile() {
   const memory = navigator.deviceMemory ?? 4;
@@ -35,35 +36,28 @@ function detectProfile() {
   const capable = memory >= 6 && cores >= 6;
   return {
     maxSide: capable ? 2560 : 1920,
-    bufferSide: 640,
-    burst: capable ? 5 : 3,
-    useImageCapture: typeof window.ImageCapture === 'function'
+    burst: capable ? 5 : 3
   };
 }
 
 const state = {
   stream: null,
   track: null,
-  imageCapture: null,
   facing: 'environment',
   mode: 'HDR',
-  busy: false,
+  capturing: false,
   torch: false,
-  buffer: [],
-  bufferRaf: 0,
-  bufferTimer: 0,
-  bufferW: 0,
-  bufferH: 0,
   profile: detectProfile(),
   fuser: null,
   installPrompt: null,
   statusTimer: 0,
   galleryUrl: null,
   viewerUrl: null,
-  lastBlob: null
+  lastBlob: null,
+  lastId: 0,
+  queue: Promise.resolve(),
+  pending: 0
 };
-
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function setStatus(message, isError = false) {
   clearTimeout(state.statusTimer);
@@ -73,114 +67,85 @@ function setStatus(message, isError = false) {
   state.statusTimer = setTimeout(() => ui.status.classList.remove('is-visible'), 3200);
 }
 
-function showProcessing(text) {
-  ui.processText.textContent = text;
-  ui.processing.hidden = false;
-}
-
-function hideProcessing() {
-  ui.processing.hidden = true;
+function updateQueueBadge() {
+  ui.queueBadge.hidden = state.pending === 0;
+  ui.queueBadge.textContent = state.pending === 1
+    ? 'Procesando 1 foto…'
+    : `${state.pending} fotos en cola`;
 }
 
 function disposeFrame(frame) {
   if (frame && typeof frame.close === 'function') frame.close();
 }
 
-function applyExifTransform(context, orientation, width, height) {
-  switch (orientation) {
-    case 2: context.translate(width, 0); context.scale(-1, 1); break;
-    case 3: context.translate(width, height); context.rotate(Math.PI); break;
-    case 4: context.translate(0, height); context.scale(1, -1); break;
-    case 5: context.rotate(Math.PI / 2); context.scale(1, -1); break;
-    case 6: context.translate(height, 0); context.rotate(Math.PI / 2); break;
-    case 7: context.translate(height, width); context.rotate(Math.PI / 2); context.scale(1, -1); break;
-    case 8: context.translate(0, width); context.rotate(-Math.PI / 2); break;
-    default: break;
-  }
-}
-
-async function readExifOrientation(blob) {
-  if (!blob || blob.size < 4) return 1;
-  const view = new DataView(await blob.arrayBuffer());
-  if (view.byteLength < 4 || view.getUint16(0, false) !== 0xffd8) return 1;
-  let offset = 2;
-  while (offset + 4 <= view.byteLength) {
-    if (view.getUint8(offset) !== 0xff) break;
-    const marker = view.getUint8(offset + 1);
-    if (marker === 0xd8 || marker === 0xd9) { offset += 2; continue; }
-    const size = view.getUint16(offset + 2, false);
-    if (marker === 0xe1) {
-      const start = offset + 4;
-      if (start + 8 <= view.byteLength &&
-          view.getUint32(start, false) === 0x45786966 &&
-          view.getUint16(start + 4, false) === 0x0000) {
-        const tiff = start + 6;
-        const little = view.getUint16(tiff, false) === 0x4949;
-        if (view.getUint16(tiff + 2, little) !== 42) return 1;
-        const ifd = tiff + view.getUint32(tiff + 4, little);
-        if (ifd + 2 > view.byteLength) return 1;
-        const entries = view.getUint16(ifd, little);
-        for (let index = 0; index < entries; index++) {
-          const entry = ifd + 2 + index * 12;
-          if (entry + 12 > view.byteLength) break;
-          if (view.getUint16(entry, little) === 0x0112) {
-            const value = view.getUint16(entry + 8, little);
-            return value >= 1 && value <= 8 ? value : 1;
-          }
-        }
-      }
-    }
-    offset += 2 + size;
-  }
-  return 1;
-}
-
-async function toFrame(source, width, height, orientation = 1) {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext('2d');
-  const sourceWidth = source.width;
-  const sourceHeight = source.height;
-  const uprightWidth = orientation >= 5 ? sourceHeight : sourceWidth;
-  const uprightHeight = orientation >= 5 ? sourceWidth : sourceHeight;
-  context.save();
-  context.scale(width / uprightWidth, height / uprightHeight);
-  applyExifTransform(context, orientation, sourceWidth, sourceHeight);
-  context.drawImage(source, 0, 0, sourceWidth, sourceHeight);
-  context.restore();
-  if (typeof createImageBitmap === 'function') return createImageBitmap(canvas);
-  return canvas;
-}
-
-async function bitmapFromBlob(blob) {
-  const orientation = await readExifOrientation(blob);
-  if (typeof createImageBitmap === 'function') {
-    try {
-      return { bitmap: await createImageBitmap(blob, { imageOrientation: 'none' }), orientation };
-    } catch (_) {
-      // Fallback below.
-    }
-  }
-  const url = URL.createObjectURL(blob);
-  const image = new Image();
-  await new Promise((resolve, reject) => {
-    image.onload = resolve;
-    image.onerror = reject;
-    image.src = url;
-  });
-  URL.revokeObjectURL(url);
-  return { bitmap: image, orientation: 1 };
-}
-
-function processingSize() {
+// Geometría basada en lo que el usuario VE, no en los metadatos del sensor.
+// Reproduce el recorte `object-fit: cover` de la vista previa para que la
+// foto final tenga exactamente la misma orientación y el mismo encuadre.
+function frameGeometry() {
   const vw = ui.viewfinder.videoWidth || 1280;
   const vh = ui.viewfinder.videoHeight || 720;
-  const scale = Math.min(1, state.profile.maxSide / Math.max(vw, vh));
+  const rect = ui.viewfinder.getBoundingClientRect();
+  const rectW = Math.max(1, rect.width || window.innerWidth);
+  const rectH = Math.max(1, rect.height || window.innerHeight);
+  const previewPortrait = rectH >= rectW;
+  const videoPortrait = vh > vw;
+  const fullW = previewPortrait === videoPortrait ? vw : vh;
+  const fullH = previewPortrait === videoPortrait ? vh : vw;
+
+  const displayAspect = rectW / rectH;
+  const sourceAspect = fullW / fullH;
+  const cropW = Math.min(fullW, Math.max(2, Math.round(
+    displayAspect > sourceAspect ? fullW : fullH * displayAspect
+  )));
+  const cropH = Math.min(fullH, Math.max(2, Math.round(
+    displayAspect > sourceAspect ? fullW / displayAspect : fullH
+  )));
+
+  const scale = Math.min(1, state.profile.maxSide / Math.max(cropW, cropH));
   return {
-    w: Math.max(2, Math.round(vw * scale)),
-    h: Math.max(2, Math.round(vh * scale))
+    fullW,
+    fullH,
+    sx: Math.round((fullW - cropW) / 2),
+    sy: Math.round((fullH - cropH) / 2),
+    cropW,
+    cropH,
+    w: Math.max(2, Math.round(cropW * scale)),
+    h: Math.max(2, Math.round(cropH * scale))
   };
+}
+
+function waitForNextFrame() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    if (typeof ui.viewfinder.requestVideoFrameCallback === 'function') {
+      ui.viewfinder.requestVideoFrameCallback(finish);
+    } else {
+      requestAnimationFrame(finish);
+    }
+    setTimeout(finish, 120);
+  });
+}
+
+// drawImage(video) dibuja el fotograma ya rotado tal como se muestra en
+// pantalla: elimina el problema de fotos giradas/de cabeza y del EXIF doble.
+async function grabFrame(geometry) {
+  const { fullW, fullH, sx, sy, cropW, cropH, w, h } = geometry;
+  const full = document.createElement('canvas');
+  full.width = fullW;
+  full.height = fullH;
+  full.getContext('2d').drawImage(ui.viewfinder, 0, 0, fullW, fullH);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  canvas.getContext('2d').drawImage(full, sx, sy, cropW, cropH, 0, 0, w, h);
+  if (typeof createImageBitmap === 'function') return createImageBitmap(canvas);
+  return canvas;
 }
 
 function getFuser(width, height) {
@@ -198,58 +163,10 @@ function canvasToBlob(canvas, type, quality) {
   });
 }
 
-function stopBuffer() {
-  if (state.bufferRaf && typeof ui.viewfinder.cancelVideoFrameCallback === 'function') {
-    ui.viewfinder.cancelVideoFrameCallback(state.bufferRaf);
-  }
-  state.bufferRaf = 0;
-  clearInterval(state.bufferTimer);
-  state.bufferTimer = 0;
-  state.buffer.forEach(disposeFrame);
-  state.buffer = [];
-}
-
-function startBuffer() {
-  stopBuffer();
-  const vw = ui.viewfinder.videoWidth || 1280;
-  const vh = ui.viewfinder.videoHeight || 720;
-  const scale = Math.min(1, state.profile.bufferSide / Math.max(vw, vh));
-  state.bufferW = Math.max(2, Math.round(vw * scale));
-  state.bufferH = Math.max(2, Math.round(vh * scale));
-  let lastPush = 0;
-
-  const push = async (now) => {
-    if (state.busy || now - lastPush < 140 || !ui.viewfinder.videoWidth) return;
-    lastPush = now;
-    const frame = await toFrame(ui.viewfinder, state.bufferW, state.bufferH);
-    state.buffer.push(frame);
-    while (state.buffer.length > 6) disposeFrame(state.buffer.shift());
-  };
-
-  if (typeof ui.viewfinder.requestVideoFrameCallback === 'function') {
-    const callback = (now) => {
-      push(now).catch(() => {});
-      state.bufferRaf = ui.viewfinder.requestVideoFrameCallback(callback);
-    };
-    state.bufferRaf = ui.viewfinder.requestVideoFrameCallback(callback);
-  } else {
-    state.bufferTimer = setInterval(() => push(performance.now()).catch(() => {}), 160);
-  }
-}
-
-function updateCapabilities() {
-  const capabilities = state.track?.getCapabilities?.() ?? {};
-  ui.flashBtn.hidden = !capabilities.torch;
-  if (!capabilities.torch) state.torch = false;
-  ui.flashBtn.classList.toggle('is-on', state.torch);
-}
-
 function stopCamera() {
-  stopBuffer();
   state.stream?.getTracks().forEach((track) => track.stop());
   state.stream = null;
   state.track = null;
-  state.imageCapture = null;
   ui.viewfinder.srcObject = null;
 }
 
@@ -279,13 +196,16 @@ async function startCamera() {
   ui.viewfinder.srcObject = state.stream;
   try { await ui.viewfinder.play(); } catch (_) { /* autoplay muted */ }
   state.track = state.stream.getVideoTracks()[0];
-  if (state.profile.useImageCapture) {
-    try { state.imageCapture = new window.ImageCapture(state.track); } catch (_) { /* fallback */ }
-  }
   ui.viewfinder.classList.toggle('mirror', state.facing === 'user');
   updateCapabilities();
-  startBuffer();
   setStatus(`Adaptado · ${state.profile.maxSide}px · ${Math.min(MODES[state.mode].frames, state.profile.burst)} tomas`);
+}
+
+function updateCapabilities() {
+  const capabilities = state.track?.getCapabilities?.() ?? {};
+  ui.flashBtn.hidden = !capabilities.torch;
+  if (!capabilities.torch) state.torch = false;
+  ui.flashBtn.classList.toggle('is-on', state.torch);
 }
 
 async function toggleTorch() {
@@ -297,43 +217,6 @@ async function toggleTorch() {
   } catch (error) {
     setStatus(`No se pudo activar la linterna: ${error.message}`, true);
   }
-}
-
-async function grabFreshFrame(width, height) {
-  if (state.imageCapture) {
-    try {
-      const blob = await state.imageCapture.takePhoto();
-      const { bitmap, orientation } = await bitmapFromBlob(blob);
-      const frame = await toFrame(bitmap, width, height, orientation);
-      disposeFrame(bitmap);
-      return frame;
-    } catch (error) {
-      console.warn('takePhoto no disponible; se usa el preview', error);
-    }
-  }
-  await delay(110);
-  return toFrame(ui.viewfinder, width, height);
-}
-
-async function grabFirstFrame() {
-  if (state.imageCapture) {
-    try {
-      const blob = await state.imageCapture.takePhoto();
-      const { bitmap, orientation } = await bitmapFromBlob(blob);
-      const uprightWidth = orientation >= 5 ? bitmap.height : bitmap.width;
-      const uprightHeight = orientation >= 5 ? bitmap.width : bitmap.height;
-      const scale = Math.min(1, state.profile.maxSide / Math.max(uprightWidth, uprightHeight));
-      const width = Math.max(2, Math.round(uprightWidth * scale));
-      const height = Math.max(2, Math.round(uprightHeight * scale));
-      const frame = await toFrame(bitmap, width, height, orientation);
-      disposeFrame(bitmap);
-      return { frame, width, height };
-    } catch (error) {
-      console.warn('Primera foto completa no disponible; se usa el preview', error);
-    }
-  }
-  const { w, h } = processingSize();
-  return { frame: await toFrame(ui.viewfinder, w, h), width: w, height: h };
 }
 
 async function grayThumbnail(frame, size = 64) {
@@ -406,62 +289,79 @@ async function alignFrames(frames, retained) {
   return aligned;
 }
 
-async function capture() {
-  if (state.busy || !state.stream) return;
-  state.busy = true;
-  ui.shutterBtn.disabled = true;
-
-  const config = MODES[state.mode];
-  const frameCount = Math.min(config.frames, state.profile.burst);
-  const frames = [];
+async function processJob(job) {
+  const { frames, gains, sigma, mirror, mode, width, height } = job;
   const alignedExtra = [];
-  let w = 0;
-  let h = 0;
 
   try {
-    showProcessing(`Capturando 1/${frameCount}…`);
-    const first = await grabFirstFrame();
-    w = first.width;
-    h = first.height;
-    frames.push(first.frame);
-
-    while (frames.length < frameCount) {
-      const frame = await grabFreshFrame(w, h);
-      if (frame) frames.push(frame);
-      showProcessing(`Capturando ${frames.length}/${frameCount}…`);
-      if (frames.length >= 10) break;
-    }
-
-    if (frames.length < 2) throw new Error('No se capturaron suficientes fotogramas');
-
-    showProcessing('Alineando…');
     const aligned = await alignFrames(frames, alignedExtra);
     const fusedFrames = [...new Set(aligned)];
+    const mergedGains = gains.slice(0, fusedFrames.length);
+    while (mergedGains.length < fusedFrames.length) mergedGains.push(1);
 
-    showProcessing('Fusionando…');
-    await delay(30);
-    const gains = config.gains.slice(0, fusedFrames.length);
-    while (gains.length < fusedFrames.length) gains.push(1);
-    const merged = getFuser(w, h).fuse(fusedFrames, gains, {
-      sigma: config.sigma,
-      mirror: state.facing === 'user'
-    });
-
-    showProcessing('Guardando…');
+    const merged = getFuser(width, height).fuse(fusedFrames, mergedGains, { sigma, mirror });
     const blob = await canvasToBlob(merged, 'image/jpeg', 0.94);
-    const id = await savePhoto(blob, { mode: state.mode, width: w, height: h });
+    const id = await savePhoto(blob, { mode, width, height });
     state.lastBlob = blob;
     state.lastId = id;
     await renderGallery();
-    showResult(blob);
-    setStatus(`Foto KAMERA guardada · ${state.mode}`);
+    setStatus(`Foto lista · ${mode}`);
   } catch (error) {
-    setStatus(`Error: ${error.message}`, true);
+    setStatus(`Error al procesar: ${error.message}`, true);
   } finally {
     [...new Set([...frames, ...alignedExtra])].forEach(disposeFrame);
-    state.busy = false;
-    ui.shutterBtn.disabled = false;
-    hideProcessing();
+  }
+}
+
+function enqueue(job) {
+  state.pending++;
+  updateQueueBadge();
+  state.queue = state.queue
+    .catch(() => {})
+    .then(() => processJob(job))
+    .finally(() => {
+      state.pending--;
+      updateQueueBadge();
+    });
+}
+
+// Solo adquiere los fotogramas: en cuanto los tiene, libera la cámara y
+// devuelve el control. El alineado, la fusión y el guardado van en cola.
+async function capture() {
+  if (state.capturing || !state.stream) return;
+  if (state.pending >= MAX_PENDING) {
+    setStatus(`Hay ${MAX_PENDING} fotos en cola; espera un instante`, true);
+    return;
+  }
+
+  state.capturing = true;
+  const config = MODES[state.mode];
+  const frameCount = Math.min(config.frames, state.profile.burst);
+  const geometry = frameGeometry();
+  const frames = [];
+
+  try {
+    for (let index = 0; index < frameCount; index++) {
+      if (index > 0) await waitForNextFrame();
+      frames.push(await grabFrame(geometry));
+    }
+
+    enqueue({
+      frames: frames.slice(),
+      gains: config.gains.slice(0, frameCount),
+      sigma: config.sigma,
+      mirror: ui.viewfinder.classList.contains('mirror'),
+      mode: state.mode,
+      width: geometry.w,
+      height: geometry.h
+    });
+    frames.length = 0; // La cola toma posesión de estos fotogramas.
+    setStatus(`Capturada · procesando en segundo plano (${state.pending} en cola)`);
+  } catch (error) {
+    setStatus(`Error al capturar: ${error.message}`, true);
+  } finally {
+    frames.forEach(disposeFrame);
+    state.capturing = false;
   }
 }
 
@@ -554,11 +454,6 @@ window.addEventListener('appinstalled', () => {
   state.installPrompt = null;
   ui.installBar.hidden = true;
   setStatus('KAMERA instalada en la pantalla de inicio');
-});
-
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) stopBuffer();
-  else if (state.stream) startBuffer();
 });
 
 if ('serviceWorker' in navigator) {

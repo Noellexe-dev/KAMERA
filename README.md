@@ -1,19 +1,18 @@
 # KAMERA (PWA)
 
-Cámara computational instalable: se abre como página, pide permiso de cámara al iniciar, mantiene un buffer de fotogramas previos y al pulsar el obturador combina varias tomas con fusión de exposición en WebGL2 para reducir contrastes extremos.
+Cámara computational instalable: se abre como página, pide permiso de cámara al iniciar y al pulsar el obturador captura una ráfaga corta directamente del vídeo en pantalla. Alinea y fusiona las tomas en WebGL2 para reducir contrastes extremos, y guarda el resultado en segundo plano sin trabar la cámara.
 
 **URL pública:** https://noellexe-dev.github.io/KAMERA/
 
 ## Estado actual
 
 - Preview full-screen con tema oscuro y acento dorado.
-- Buffer circular de los últimos fotogramas (“disparo desde que se abre”).
 - Ráfaga de 3 o 5 tomas según capacidades del dispositivo.
+- Captura desde el elemento `<video>`: la foto sale con la **misma orientación y encuadre** que la vista previa (sin fotos giradas ni EXIF duplicado).
 - Fusión HDR por ganancias en espacio lineal + tone mapping ACES + conversión sRGB final en WebGL2.
 - Alineado por traslación de los fotogramas antes de fusionar (menos fantasmas).
-- La fusión usa solo tomas completas del sensor; el buffer previo queda para vista previa inmediata.
-- Orientación EXIF aplicada explícitamente (corrige fotos giradas en Samsung Galaxy A14).
-- Punto negro, contraste suave y nitidez equilibrada para eliminar el velo blanco y recuperar detalle.
+- Levantamiento suave de sombras, saturación moderada y contrastes calmados (acabado natural estilo GCam).
+- Procesado en cola en segundo plano: el obturador queda libre apenas se dispara; hasta 3 fotos esperando, con indicador de cola.
 - Modos `AUTO`, `HDR` y `NOCHE`.
 - Galería local en IndexedDB, descarga y compartir.
 - Instalable desde Chrome Android (icono en pantalla de inicio) mediante `manifest.webmanifest` + service worker.
